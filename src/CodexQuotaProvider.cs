@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -12,6 +13,8 @@ namespace CodexQuotaWidget
     {
         private const int InitializeRequestId = 1;
         private const int MaxProtocolLineChars = 1024 * 1024;
+        private const int RefreshIntervalSeconds = 5;
+        private const int RequestTimeoutSeconds = 15;
         private readonly object _sync = new object();
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
         private readonly Timer _maintenanceTimer;
@@ -22,8 +25,12 @@ namespace CodexQuotaWidget
         private bool _initialized;
         private bool _requestPending;
         private bool _refreshAfterPending;
+        private bool _sessionRefreshAfterPending;
         private bool _stopping;
         private int _pendingRequestId;
+        private PendingRequestKind _pendingRequestKind;
+        private string[] _sessionWorkspacePaths = new string[0];
+        private CodexSessionSnapshot _pendingSessionSnapshot;
         private int _nextRequestId = 100;
         private int _restartDelaySeconds = 3;
         private int _readFailureCount;
@@ -40,6 +47,7 @@ namespace CodexQuotaWidget
 
         public event EventHandler<QuotaSnapshotEventArgs> SnapshotReceived;
         public event EventHandler<ProviderStatusEventArgs> StatusChanged;
+        public event EventHandler<CodexSessionSnapshotEventArgs> SessionSnapshotReceived;
 
         public void Start()
         {
@@ -112,6 +120,73 @@ namespace CodexQuotaWidget
             }
         }
 
+        public void RefreshSessionInfo(params string[] workspacePaths)
+        {
+            List<string> normalizedPaths = new List<string>();
+            if (workspacePaths != null)
+            {
+                foreach (string workspacePath in workspacePaths)
+                {
+                    string normalized = NormalizeAbsoluteDirectory(workspacePath);
+                    if (normalized == null)
+                    {
+                        continue;
+                    }
+
+                    bool duplicate = false;
+                    foreach (string existing in normalizedPaths)
+                    {
+                        if (string.Equals(existing, normalized, StringComparison.OrdinalIgnoreCase))
+                        {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+
+                    if (!duplicate)
+                    {
+                        normalizedPaths.Add(normalized);
+                    }
+                }
+            }
+
+            if (normalizedPaths.Count == 0)
+            {
+                RaiseSessionSnapshot(CreateUnavailableSessionSnapshot("未检测到可关联的 Codex 工作区"));
+                return;
+            }
+
+            Process failedProcess = null;
+            lock (_sync)
+            {
+                if (_stopping)
+                {
+                    return;
+                }
+
+                _sessionWorkspacePaths = normalizedPaths.ToArray();
+                if (_process == null || SafeHasExited(_process) || !_initialized || _requestPending)
+                {
+                    _sessionRefreshAfterPending = true;
+                    return;
+                }
+
+                try
+                {
+                    SendSessionRootRequestLocked();
+                }
+                catch
+                {
+                    failedProcess = _process;
+                }
+            }
+
+            if (failedProcess != null)
+            {
+                Disconnect(failedProcess, "Codex 连接已中断，正在重连…", true);
+            }
+        }
+
         private void Maintain(object state)
         {
             try
@@ -149,12 +224,15 @@ namespace CodexQuotaWidget
                     processToRestart = _process;
                     restartReason = "Codex 连接超时";
                 }
-                else if (!missing && _requestPending && now - _lastRequestUtc > TimeSpan.FromSeconds(60))
+                else if (!missing && _requestPending && now - _lastRequestUtc > TimeSpan.FromSeconds(RequestTimeoutSeconds))
                 {
                     processToRestart = _process;
-                    restartReason = "额度读取超时";
+                    restartReason = _pendingRequestKind == PendingRequestKind.SessionRoot ||
+                        _pendingRequestKind == PendingRequestKind.SessionChildren
+                        ? "Codex 任务信息读取超时"
+                        : "额度读取超时";
                 }
-                else if (!missing && _initialized && !_requestPending && now - _lastSnapshotUtc > TimeSpan.FromSeconds(60))
+                else if (!missing && _initialized && !_requestPending && now - _lastSnapshotUtc > TimeSpan.FromSeconds(RefreshIntervalSeconds))
                 {
                     try
                     {
@@ -249,9 +327,12 @@ namespace CodexQuotaWidget
                         _writer = writer;
                         _starting = false;
                         _initialized = false;
-                    _requestPending = false;
-                    _refreshAfterPending = false;
-                    _readFailureCount = 0;
+                        _requestPending = false;
+                        _pendingRequestKind = PendingRequestKind.None;
+                        _pendingSessionSnapshot = null;
+                        _refreshAfterPending = false;
+                        _sessionRefreshAfterPending = _sessionWorkspacePaths.Length > 0;
+                        _readFailureCount = 0;
                         _processStartedUtc = DateTime.UtcNow;
                     }
                 }
@@ -275,7 +356,7 @@ namespace CodexQuotaWidget
                 Dictionary<string, object> clientInfo = new Dictionary<string, object>();
                 clientInfo["name"] = "codex-quota-widget";
                 clientInfo["title"] = "Codex Quota Widget";
-                clientInfo["version"] = "1.0.0";
+                clientInfo["version"] = "2.0.0";
 
                 Dictionary<string, object> capabilities = new Dictionary<string, object>();
                 capabilities["experimentalApi"] = true;
@@ -492,14 +573,15 @@ namespace CodexQuotaWidget
             }
 
             int expectedId;
+            PendingRequestKind expectedKind;
             lock (_sync)
             {
                 expectedId = _pendingRequestId;
+                expectedKind = _pendingRequestKind;
             }
 
             if (id == expectedId && id >= 100)
             {
-                bool refreshAgain;
                 lock (_sync)
                 {
                     if (_process != process)
@@ -508,42 +590,88 @@ namespace CodexQuotaWidget
                     }
 
                     _requestPending = false;
-                    refreshAgain = _refreshAfterPending;
-                    _refreshAfterPending = false;
+                    _pendingRequestKind = PendingRequestKind.None;
                 }
 
                 IDictionary<string, object> error = JsonHelpers.GetObject(message, "error");
                 IDictionary<string, object> result = JsonHelpers.GetObject(message, "result");
-                QuotaSnapshot snapshot;
-                if (error != null || !TryParseSnapshot(result, out snapshot))
+                if (expectedKind == PendingRequestKind.RateLimits)
                 {
+                    QuotaSnapshot snapshot;
+                    if (error != null || !TryParseSnapshot(result, out snapshot))
+                    {
+                        lock (_sync)
+                        {
+                            _readFailureCount = Math.Min(8, _readFailureCount + 1);
+                            int exponent = Math.Min(3, _readFailureCount - 1);
+                            int retrySeconds = Math.Min(60, 10 * (1 << exponent));
+                            _lastSnapshotUtc = DateTime.UtcNow.Subtract(
+                                TimeSpan.FromSeconds(RefreshIntervalSeconds - retrySeconds));
+                        }
+                        RaiseStatus("暂时无法读取额度，正在自动重试", true);
+                    }
+                    else
+                    {
+                        lock (_sync)
+                        {
+                            _lastSnapshotUtc = DateTime.UtcNow;
+                            _restartDelaySeconds = 3;
+                            _readFailureCount = 0;
+                        }
+
+                        RaiseSnapshot(snapshot);
+                        RaiseStatus("实时同步", false);
+                    }
+                }
+                else if (expectedKind == PendingRequestKind.SessionRoot)
+                {
+                    CodexSessionSnapshot sessionSnapshot;
+                    if (error != null || !TryParseSessionSnapshot(result, out sessionSnapshot))
+                    {
+                        sessionSnapshot = CreateUnavailableSessionSnapshot("Codex 任务信息暂不可用");
+                    }
+
+                    if (string.IsNullOrWhiteSpace(sessionSnapshot.ErrorMessage) &&
+                        !string.IsNullOrWhiteSpace(sessionSnapshot.ThreadId))
+                    {
+                        lock (_sync)
+                        {
+                            if (_process != process || _stopping)
+                            {
+                                return;
+                            }
+
+                            _pendingSessionSnapshot = sessionSnapshot;
+                            SendSessionChildrenRequestLocked(sessionSnapshot.ThreadId);
+                        }
+
+                        return;
+                    }
+
+                    RaiseSessionSnapshot(sessionSnapshot);
+                }
+                else if (expectedKind == PendingRequestKind.SessionChildren)
+                {
+                    CodexSessionSnapshot sessionSnapshot;
                     lock (_sync)
                     {
-                        _readFailureCount = Math.Min(8, _readFailureCount + 1);
-                        int exponent = Math.Min(3, _readFailureCount - 1);
-                        int retrySeconds = Math.Min(60, 10 * (1 << exponent));
-                        _lastSnapshotUtc = DateTime.UtcNow.Subtract(TimeSpan.FromSeconds(60 - retrySeconds));
+                        sessionSnapshot = _pendingSessionSnapshot;
+                        _pendingSessionSnapshot = null;
                     }
-                    RaiseStatus("暂时无法读取额度，正在自动重试", true);
-                }
-                else
-                {
-                    lock (_sync)
+
+                    if (sessionSnapshot == null)
                     {
-                        _lastSnapshotUtc = DateTime.UtcNow;
-                        _restartDelaySeconds = 3;
-                        _readFailureCount = 0;
+                        sessionSnapshot = CreateUnavailableSessionSnapshot("Codex 子任务信息暂不可用");
+                    }
+                    else if (error != null || !TryParseSubagentSnapshot(result, sessionSnapshot))
+                    {
+                        sessionSnapshot.SubagentCountAvailable = false;
                     }
 
-                    RaiseSnapshot(snapshot);
-                    RaiseStatus("实时同步", false);
+                    RaiseSessionSnapshot(sessionSnapshot);
                 }
 
-                if (refreshAgain)
-                {
-                    ForceRefresh();
-                }
-
+                SendNextPendingRequest(process);
                 return;
             }
 
@@ -615,6 +743,223 @@ namespace CodexQuotaWidget
             return true;
         }
 
+        private static bool TryParseSessionSnapshot(
+            IDictionary<string, object> result,
+            out CodexSessionSnapshot snapshot)
+        {
+            snapshot = null;
+            if (result == null)
+            {
+                return false;
+            }
+
+            IEnumerable data = JsonHelpers.GetValue(result, "data") as IEnumerable;
+            if (data == null || data is string)
+            {
+                return false;
+            }
+
+            List<IDictionary<string, object>> threads = new List<IDictionary<string, object>>();
+            foreach (object item in data)
+            {
+                IDictionary<string, object> thread = JsonHelpers.AsObject(item);
+                if (thread != null)
+                {
+                    threads.Add(thread);
+                }
+            }
+
+            IDictionary<string, object> rootThread = null;
+            foreach (IDictionary<string, object> thread in threads)
+            {
+                if (!IsSubagentThread(thread))
+                {
+                    rootThread = thread;
+                    break;
+                }
+            }
+
+            if (rootThread == null)
+            {
+                snapshot = CreateUnavailableSessionSnapshot("该工作区暂无 Codex 任务");
+                return true;
+            }
+
+            string rootId = JsonHelpers.GetString(rootThread, "id");
+            string sessionId = JsonHelpers.GetString(rootThread, "sessionId");
+            if (string.IsNullOrWhiteSpace(sessionId))
+            {
+                sessionId = rootId;
+            }
+
+            int subagentCount = 0;
+            int activeSubagentCount = 0;
+            foreach (IDictionary<string, object> thread in threads)
+            {
+                if (!IsSubagentThread(thread))
+                {
+                    continue;
+                }
+
+                string childSessionId = JsonHelpers.GetString(thread, "sessionId");
+                string parentThreadId = JsonHelpers.GetString(thread, "parentThreadId");
+                bool belongsToRoot =
+                    (!string.IsNullOrWhiteSpace(sessionId) &&
+                     string.Equals(childSessionId, sessionId, StringComparison.Ordinal)) ||
+                    (!string.IsNullOrWhiteSpace(rootId) &&
+                     string.Equals(parentThreadId, rootId, StringComparison.Ordinal));
+                if (!belongsToRoot)
+                {
+                    continue;
+                }
+
+                subagentCount = Math.Min(int.MaxValue, subagentCount + 1);
+                if (string.Equals(GetThreadStatus(thread), "active", StringComparison.OrdinalIgnoreCase))
+                {
+                    activeSubagentCount = Math.Min(int.MaxValue, activeSubagentCount + 1);
+                }
+            }
+
+            string title = JsonHelpers.GetString(rootThread, "name");
+            if (string.IsNullOrWhiteSpace(title))
+            {
+                title = JsonHelpers.GetString(rootThread, "preview");
+            }
+
+            snapshot = new CodexSessionSnapshot
+            {
+                ThreadId = rootId,
+                TaskTitle = SanitizeUiText(title, 120),
+                ThreadStatus = GetThreadStatus(rootThread),
+                ThreadSource = GetThreadSource(rootThread),
+                SubagentCount = subagentCount,
+                ActiveSubagentCount = activeSubagentCount,
+                SubagentCountAvailable = threads.Count > 1,
+                SubagentCountIsLowerBound = JsonHelpers.GetValue(result, "nextCursor") != null,
+                RefreshedAtLocal = DateTime.Now
+            };
+            return true;
+        }
+
+        private static bool TryParseSubagentSnapshot(
+            IDictionary<string, object> result,
+            CodexSessionSnapshot snapshot)
+        {
+            if (result == null || snapshot == null)
+            {
+                return false;
+            }
+
+            IEnumerable data = JsonHelpers.GetValue(result, "data") as IEnumerable;
+            if (data == null || data is string)
+            {
+                return false;
+            }
+
+            int count = 0;
+            int activeCount = 0;
+            foreach (object item in data)
+            {
+                IDictionary<string, object> thread = JsonHelpers.AsObject(item);
+                if (thread == null || !IsSubagentThread(thread))
+                {
+                    continue;
+                }
+
+                count++;
+                if (string.Equals(GetThreadStatus(thread), "active", StringComparison.OrdinalIgnoreCase))
+                {
+                    activeCount++;
+                }
+            }
+
+            snapshot.SubagentCount = count;
+            snapshot.ActiveSubagentCount = activeCount;
+            snapshot.SubagentCountAvailable = true;
+            snapshot.SubagentCountIsLowerBound = JsonHelpers.GetValue(result, "nextCursor") != null;
+            snapshot.RefreshedAtLocal = DateTime.Now;
+            return true;
+        }
+
+        private static bool IsSubagentThread(IDictionary<string, object> thread)
+        {
+            string source = GetThreadSource(thread);
+            return (!string.IsNullOrWhiteSpace(source) &&
+                    source.IndexOf("subAgent", StringComparison.OrdinalIgnoreCase) >= 0) ||
+                   !string.IsNullOrWhiteSpace(JsonHelpers.GetString(thread, "parentThreadId"));
+        }
+
+        private static string GetThreadStatus(IDictionary<string, object> thread)
+        {
+            IDictionary<string, object> status = JsonHelpers.GetObject(thread, "status");
+            return SanitizeUiText(JsonHelpers.GetString(status, "type"), 40);
+        }
+
+        private static string GetThreadSource(IDictionary<string, object> thread)
+        {
+            object raw = JsonHelpers.GetValue(thread, "source");
+            string source = raw as string;
+            IDictionary<string, object> sourceObject = JsonHelpers.AsObject(raw);
+            if (string.IsNullOrWhiteSpace(source) && sourceObject != null)
+            {
+                source = JsonHelpers.GetString(sourceObject, "type");
+                if (string.IsNullOrWhiteSpace(source))
+                {
+                    foreach (KeyValuePair<string, object> item in sourceObject)
+                    {
+                        source = item.Key;
+                        break;
+                    }
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(source))
+            {
+                raw = JsonHelpers.GetValue(thread, "threadSource");
+                source = raw as string;
+                sourceObject = JsonHelpers.AsObject(raw);
+                if (string.IsNullOrWhiteSpace(source) && sourceObject != null)
+                {
+                    source = JsonHelpers.GetString(sourceObject, "type");
+                }
+            }
+
+            return SanitizeUiText(source, 48);
+        }
+
+        private static string SanitizeUiText(string value, int maxLength)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return null;
+            }
+
+            StringBuilder safe = new StringBuilder(Math.Min(value.Length, maxLength));
+            foreach (char character in value.Trim())
+            {
+                if (safe.Length >= maxLength)
+                {
+                    break;
+                }
+
+                if (!char.IsControl(character))
+                {
+                    safe.Append(character);
+                }
+            }
+
+            return safe.ToString().Trim();
+        }
+
+        private static CodexSessionSnapshot CreateUnavailableSessionSnapshot(string message)
+        {
+            return new CodexSessionSnapshot
+            {
+                RefreshedAtLocal = DateTime.Now,
+                ErrorMessage = message
+            };
+        }
+
         private static RateLimitWindow ParseWindow(IDictionary<string, object> source)
         {
             if (source == null)
@@ -642,6 +987,7 @@ namespace CodexQuotaWidget
             request["method"] = "account/rateLimits/read";
             request["params"] = null;
             _pendingRequestId = id;
+            _pendingRequestKind = PendingRequestKind.RateLimits;
             _requestPending = true;
             _lastRequestUtc = DateTime.UtcNow;
             try
@@ -651,7 +997,121 @@ namespace CodexQuotaWidget
             catch
             {
                 _requestPending = false;
+                _pendingRequestKind = PendingRequestKind.None;
+                _pendingSessionSnapshot = null;
                 throw;
+            }
+        }
+
+        private void SendSessionRootRequestLocked()
+        {
+            if (_writer == null || !_initialized || _requestPending || _sessionWorkspacePaths.Length == 0)
+            {
+                return;
+            }
+
+            Dictionary<string, object> parameters = new Dictionary<string, object>();
+            parameters["limit"] = 1;
+            parameters["sortKey"] = "recency_at";
+            parameters["sortDirection"] = "desc";
+            parameters["archived"] = false;
+            parameters["useStateDbOnly"] = true;
+            parameters["cwd"] = _sessionWorkspacePaths;
+            parameters["sourceKinds"] = new string[]
+            {
+                "cli",
+                "vscode",
+                "exec",
+                "appServer",
+                "unknown"
+            };
+
+            int id = ++_nextRequestId;
+            Dictionary<string, object> request = new Dictionary<string, object>();
+            request["id"] = id;
+            request["method"] = "thread/list";
+            request["params"] = parameters;
+            _pendingRequestId = id;
+            _pendingRequestKind = PendingRequestKind.SessionRoot;
+            _requestPending = true;
+            _lastRequestUtc = DateTime.UtcNow;
+            try
+            {
+                SendLocked(request);
+            }
+            catch
+            {
+                _requestPending = false;
+                _pendingRequestKind = PendingRequestKind.None;
+                throw;
+            }
+        }
+
+        private void SendSessionChildrenRequestLocked(string parentThreadId)
+        {
+            if (_writer == null || !_initialized || _requestPending || string.IsNullOrWhiteSpace(parentThreadId))
+            {
+                return;
+            }
+
+            Dictionary<string, object> parameters = new Dictionary<string, object>();
+            parameters["limit"] = 100;
+            parameters["sortKey"] = "recency_at";
+            parameters["sortDirection"] = "desc";
+            parameters["archived"] = false;
+            parameters["useStateDbOnly"] = true;
+            parameters["parentThreadId"] = parentThreadId;
+            parameters["sourceKinds"] = new string[]
+            {
+                "subAgent",
+                "subAgentReview",
+                "subAgentCompact",
+                "subAgentThreadSpawn",
+                "subAgentOther"
+            };
+
+            int id = ++_nextRequestId;
+            Dictionary<string, object> request = new Dictionary<string, object>();
+            request["id"] = id;
+            request["method"] = "thread/list";
+            request["params"] = parameters;
+            _pendingRequestId = id;
+            _pendingRequestKind = PendingRequestKind.SessionChildren;
+            _requestPending = true;
+            _lastRequestUtc = DateTime.UtcNow;
+            try
+            {
+                SendLocked(request);
+            }
+            catch
+            {
+                _requestPending = false;
+                _pendingRequestKind = PendingRequestKind.None;
+                throw;
+            }
+        }
+
+        private void SendNextPendingRequest(Process process)
+        {
+            lock (_sync)
+            {
+                if (_process != process || _stopping || !_initialized || _requestPending)
+                {
+                    return;
+                }
+
+                if (_sessionRefreshAfterPending && _sessionWorkspacePaths.Length > 0)
+                {
+                    _sessionRefreshAfterPending = false;
+                    SendSessionRootRequestLocked();
+                    return;
+                }
+
+                if (_refreshAfterPending)
+                {
+                    _refreshAfterPending = false;
+                    SendRateLimitRequestLocked();
+                }
             }
         }
 
@@ -707,7 +1167,10 @@ namespace CodexQuotaWidget
                 _writer = null;
                 _initialized = false;
                 _requestPending = false;
+                _pendingRequestKind = PendingRequestKind.None;
+                _pendingSessionSnapshot = null;
                 _refreshAfterPending = false;
+                _sessionRefreshAfterPending = _sessionWorkspacePaths.Length > 0;
                 ScheduleRestartLocked();
                 changed = true;
             }
@@ -1021,6 +1484,15 @@ namespace CodexQuotaWidget
             }
         }
 
+        private void RaiseSessionSnapshot(CodexSessionSnapshot snapshot)
+        {
+            EventHandler<CodexSessionSnapshotEventArgs> handler = SessionSnapshotReceived;
+            if (handler != null)
+            {
+                handler(this, new CodexSessionSnapshotEventArgs(snapshot));
+            }
+        }
+
         private void RaiseStatus(string message, bool isError)
         {
             EventHandler<ProviderStatusEventArgs> handler = StatusChanged;
@@ -1053,6 +1525,14 @@ namespace CodexQuotaWidget
 
             _maintenanceTimer.Dispose();
             CleanupProcess(process, writer, processJob, true);
+        }
+
+        private enum PendingRequestKind
+        {
+            None,
+            RateLimits,
+            SessionRoot,
+            SessionChildren
         }
 
         private sealed class LaunchInfo

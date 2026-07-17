@@ -7,10 +7,12 @@ namespace CodexQuotaWidget
     {
         private static int Main()
         {
-            using (ManualResetEvent completed = new ManualResetEvent(false))
+            using (ManualResetEvent quotaCompleted = new ManualResetEvent(false))
+            using (ManualResetEvent sessionCompleted = new ManualResetEvent(false))
             using (CodexQuotaProvider provider = new CodexQuotaProvider())
             {
-                bool success = false;
+                bool quotaSuccess = false;
+                bool sessionSuccess = false;
                 provider.SnapshotReceived += delegate(object sender, QuotaSnapshotEventArgs eventArgs)
                 {
                     QuotaSnapshot snapshot = eventArgs.Snapshot;
@@ -22,8 +24,24 @@ namespace CodexQuotaWidget
                         primaryRemaining,
                         secondaryRemaining,
                         snapshot.ReceivedAtLocal);
-                    success = true;
-                    completed.Set();
+                    quotaSuccess = true;
+                    quotaCompleted.Set();
+                };
+                provider.SessionSnapshotReceived += delegate(object sender, CodexSessionSnapshotEventArgs eventArgs)
+                {
+                    CodexSessionSnapshot snapshot = eventArgs.Snapshot;
+                    sessionSuccess = string.IsNullOrWhiteSpace(snapshot.ErrorMessage);
+                    Console.WriteLine(
+                        "SESSION available={0} subagents={1} active={2}",
+                        sessionSuccess,
+                        snapshot.SubagentCount,
+                        snapshot.ActiveSubagentCount);
+                    if (!sessionSuccess)
+                    {
+                        Console.Error.WriteLine("SESSION STATUS " + snapshot.ErrorMessage);
+                    }
+
+                    sessionCompleted.Set();
                 };
                 provider.StatusChanged += delegate(object sender, ProviderStatusEventArgs eventArgs)
                 {
@@ -32,15 +50,21 @@ namespace CodexQuotaWidget
                         Console.Error.WriteLine("STATUS " + eventArgs.Message);
                     }
                 };
-
+                provider.RefreshSessionInfo(Environment.CurrentDirectory);
                 provider.Start();
-                if (!completed.WaitOne(TimeSpan.FromSeconds(65)))
+                if (!quotaCompleted.WaitOne(TimeSpan.FromSeconds(65)))
                 {
                     Console.Error.WriteLine("FAIL timed out waiting for a Codex quota snapshot");
                     return 2;
                 }
 
-                return success ? 0 : 1;
+                if (!sessionCompleted.WaitOne(TimeSpan.FromSeconds(20)))
+                {
+                    Console.Error.WriteLine("FAIL timed out waiting for Codex task metadata");
+                    return 3;
+                }
+
+                return quotaSuccess && sessionSuccess ? 0 : 1;
             }
         }
     }

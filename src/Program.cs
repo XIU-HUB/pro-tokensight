@@ -10,8 +10,9 @@ using System.Windows.Threading;
 [assembly: AssemblyDescription("A live desktop quota widget for Codex")]
 [assembly: AssemblyCompany("Local")]
 [assembly: AssemblyProduct("Codex Quota Widget")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("2.0.0.0")]
+[assembly: AssemblyFileVersion("2.0.0.0")]
+[assembly: AssemblyInformationalVersion("2.0.0")]
 [assembly: TargetFramework(".NETFramework,Version=v4.7.2", FrameworkDisplayName = ".NET Framework 4.7.2")]
 
 namespace CodexQuotaWidget

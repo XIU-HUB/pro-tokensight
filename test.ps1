@@ -27,6 +27,7 @@ $sources = @(
     (Join-Path $projectRoot 'src\QuotaModels.cs'),
     (Join-Path $projectRoot 'src\JsonHelpers.cs'),
     (Join-Path $projectRoot 'src\ProcessJob.cs'),
+    (Join-Path $projectRoot 'src\CodexSessionModels.cs'),
     (Join-Path $projectRoot 'src\CodexQuotaProvider.cs'),
     (Join-Path $projectRoot 'tests\ProviderSmokeTest.cs')
 )

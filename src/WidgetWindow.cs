@@ -20,6 +20,7 @@ namespace CodexQuotaWidget
     {
         private const double ExpandedWidth = 384;
         private const double BaseExpandedHeight = 234;
+        private const double EnvironmentPanelHeight = 270;
         private const double CollapsedWidth = 240;
         private const double CollapsedHeight = 89;
         private const double WorkAreaMargin = 8;
@@ -27,6 +28,7 @@ namespace CodexQuotaWidget
         private const int TransitionMilliseconds = 160;
 
         private readonly CodexQuotaProvider _provider;
+        private readonly EnvironmentInfoProvider _environmentProvider;
         private readonly WidgetSettings _settings;
         private readonly DispatcherTimer _clockTimer;
         private readonly DispatcherTimer _hoverTimer;
@@ -42,6 +44,15 @@ namespace CodexQuotaWidget
         private readonly TextBlock _loadingTitle;
         private readonly TextBlock _loadingDetail;
         private readonly TextBlock _extrasText;
+        private readonly TextBlock _environmentRefreshText;
+        private readonly TextBlock _environmentChangesText;
+        private readonly TextBlock _environmentRepositoryText;
+        private readonly TextBlock _environmentBranchText;
+        private readonly TextBlock _environmentGitHubText;
+        private readonly TextBlock _environmentPlanText;
+        private readonly TextBlock _environmentAgentsText;
+        private readonly TextBlock _environmentProcessText;
+        private readonly TextBlock _environmentSourcesText;
         private readonly Border _pinButton;
         private readonly Border _refreshButton;
         private readonly Border _closeButton;
@@ -58,6 +69,8 @@ namespace CodexQuotaWidget
         private Forms.ToolStripMenuItem _startupMenuItem;
         private Drawing.Icon _trayIcon;
         private QuotaSnapshot _snapshot;
+        private EnvironmentSnapshot _environmentSnapshot;
+        private CodexSessionSnapshot _sessionSnapshot;
         private bool _allowClose;
         private bool _disposed;
         private bool _shownTrayHint;
@@ -70,13 +83,14 @@ namespace CodexQuotaWidget
         private bool _hasCompactPosition;
         private int _transitionVersion;
         private int _hoverReconcileVersion;
-        private double _expandedHeight = BaseExpandedHeight;
+        private double _expandedHeight = BaseExpandedHeight + EnvironmentPanelHeight;
         private double _compactLeft;
         private double _compactTop;
 
         public WidgetWindow(CodexQuotaProvider provider, WidgetSettings settings)
         {
             _provider = provider;
+            _environmentProvider = new EnvironmentInfoProvider();
             _settings = settings;
 
             Title = "Codex 额度";
@@ -171,12 +185,26 @@ namespace CodexQuotaWidget
             _extrasText.Visibility = Visibility.Collapsed;
             quotaStack.Children.Add(_extrasText);
 
+            Border environmentCard = BuildEnvironmentCard(
+                out _environmentRefreshText,
+                out _environmentChangesText,
+                out _environmentRepositoryText,
+                out _environmentBranchText,
+                out _environmentGitHubText,
+                out _environmentPlanText,
+                out _environmentAgentsText,
+                out _environmentProcessText,
+                out _environmentSourcesText);
+            quotaStack.Children.Add(environmentCard);
+
             _footer = BuildFooter(out _statusDot, out _statusText);
             Grid.SetRow(_footer, 2);
             layout.Children.Add(_footer);
 
             _provider.SnapshotReceived += ProviderSnapshotReceived;
             _provider.StatusChanged += ProviderStatusChanged;
+            _provider.SessionSnapshotReceived += SessionSnapshotReceived;
+            _environmentProvider.SnapshotReceived += EnvironmentSnapshotReceived;
 
             _clockTimer = new DispatcherTimer(DispatcherPriority.Background);
             _clockTimer.Interval = TimeSpan.FromSeconds(1);
@@ -430,6 +458,120 @@ namespace CodexQuotaWidget
             return card;
         }
 
+        private static Border BuildEnvironmentCard(
+            out TextBlock refreshText,
+            out TextBlock changesText,
+            out TextBlock repositoryText,
+            out TextBlock branchText,
+            out TextBlock githubText,
+            out TextBlock taskText,
+            out TextBlock agentsText,
+            out TextBlock processText,
+            out TextBlock sourcesText)
+        {
+            Border card = new Border();
+            card.Height = EnvironmentPanelHeight - 9;
+            card.Background = Palette.Card;
+            card.BorderBrush = Palette.BorderSoft;
+            card.BorderThickness = new Thickness(1);
+            card.CornerRadius = new CornerRadius(11);
+            card.Padding = new Thickness(12, 9, 12, 9);
+            card.Margin = new Thickness(0, 0, 0, 9);
+            card.Cursor = Cursors.SizeAll;
+
+            StackPanel stack = new StackPanel();
+            card.Child = stack;
+
+            Grid header = new Grid();
+            header.Height = 24;
+            header.ColumnDefinitions.Add(new ColumnDefinition());
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            stack.Children.Add(header);
+
+            TextBlock title = new TextBlock();
+            title.Text = "环境信息";
+            title.Foreground = Palette.Text;
+            title.FontFamily = new FontFamily("Microsoft YaHei UI");
+            title.FontSize = 12;
+            title.FontWeight = FontWeights.SemiBold;
+            title.VerticalAlignment = VerticalAlignment.Center;
+            header.Children.Add(title);
+
+            refreshText = new TextBlock();
+            refreshText.Text = "正在读取";
+            refreshText.Foreground = Palette.TextFaint;
+            refreshText.FontFamily = new FontFamily("Microsoft YaHei UI");
+            refreshText.FontSize = 9.5;
+            refreshText.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(refreshText, 1);
+            header.Children.Add(refreshText);
+
+            AddEnvironmentSeparator(stack);
+            AddEnvironmentRow(stack, "±", "变更", out changesText);
+            AddEnvironmentRow(stack, "▣", "仓库", out repositoryText);
+            AddEnvironmentRow(stack, "⑂", "分支", out branchText);
+            AddEnvironmentRow(stack, "●", "GitHub", out githubText);
+            AddEnvironmentSeparator(stack);
+            AddEnvironmentRow(stack, "◇", "最近任务", out taskText);
+            AddEnvironmentRow(stack, "◌", "子任务", out agentsText);
+            AddEnvironmentRow(stack, "▹", "后台进程", out processText);
+            AddEnvironmentRow(stack, "↗", "来源", out sourcesText);
+            return card;
+        }
+
+        private static void AddEnvironmentSeparator(Panel panel)
+        {
+            Border separator = new Border();
+            separator.Height = 1;
+            separator.Background = Palette.BorderSoft;
+            separator.Margin = new Thickness(0, 4, 0, 4);
+            separator.IsHitTestVisible = false;
+            panel.Children.Add(separator);
+        }
+
+        private static void AddEnvironmentRow(
+            Panel panel,
+            string glyph,
+            string label,
+            out TextBlock valueText)
+        {
+            Grid row = new Grid();
+            row.Height = 24;
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(24) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(72) });
+            row.ColumnDefinitions.Add(new ColumnDefinition());
+            panel.Children.Add(row);
+
+            TextBlock icon = new TextBlock();
+            icon.Text = glyph;
+            icon.Foreground = Palette.TextMuted;
+            icon.FontFamily = new FontFamily("Segoe UI Symbol");
+            icon.FontSize = 13;
+            icon.VerticalAlignment = VerticalAlignment.Center;
+            row.Children.Add(icon);
+
+            TextBlock labelText = new TextBlock();
+            labelText.Text = label;
+            labelText.Foreground = Palette.TextMuted;
+            labelText.FontFamily = new FontFamily("Microsoft YaHei UI");
+            labelText.FontSize = 10.5;
+            labelText.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(labelText, 1);
+            row.Children.Add(labelText);
+
+            valueText = new TextBlock();
+            valueText.Text = "—";
+            valueText.Foreground = Palette.Text;
+            valueText.FontFamily = new FontFamily("Microsoft YaHei UI");
+            valueText.FontSize = 10.5;
+            valueText.HorizontalAlignment = HorizontalAlignment.Right;
+            valueText.VerticalAlignment = VerticalAlignment.Center;
+            valueText.TextAlignment = TextAlignment.Right;
+            valueText.TextTrimming = TextTrimming.CharacterEllipsis;
+            Grid.SetColumn(valueText, 2);
+            row.Children.Add(valueText);
+        }
+
         private static Border BuildFooter(out Ellipse statusDot, out TextBlock statusText)
         {
             Border footer = new Border();
@@ -508,6 +650,7 @@ namespace CodexQuotaWidget
             ApplySavedPosition();
             SetCollapsedState(!ShouldExpandForCursor(), false, true);
             _provider.Start();
+            _environmentProvider.Start();
         }
 
         private void ApplySavedPosition()
@@ -602,6 +745,8 @@ namespace CodexQuotaWidget
                 return;
             }
 
+            bool refreshOnExpand = !collapsed && _isCollapsed;
+
             double currentWidth = IsFinite(Width) && Width > 0 ? Width : ActualWidth;
             double currentHeight = IsFinite(Height) && Height > 0 ? Height : ActualHeight;
             double currentLeft = IsFinite(Left) ? Left : 0;
@@ -618,6 +763,11 @@ namespace CodexQuotaWidget
             _isAnimating = false;
             _isCollapsed = collapsed;
             UpdateHoverTimer();
+
+            if (refreshOnExpand)
+            {
+                RefreshAllData();
+            }
 
             ApplyCollapsedLayout(collapsed);
 
@@ -757,7 +907,13 @@ namespace CodexQuotaWidget
         private void RefreshClicked(object sender, MouseButtonEventArgs eventArgs)
         {
             eventArgs.Handled = true;
+            RefreshAllData();
+        }
+
+        private void RefreshAllData()
+        {
             _provider.ForceRefresh();
+            _environmentProvider.ForceRefresh();
         }
 
         private void CloseClicked(object sender, MouseButtonEventArgs eventArgs)
@@ -794,6 +950,7 @@ namespace CodexQuotaWidget
                 _statusDot.Fill = Palette.Teal;
                 UpdateStatusWithTime("实时同步");
                 UpdateCompactSummary();
+                UpdateEnvironmentProcessText();
                 AdjustHeight();
             }));
         }
@@ -830,13 +987,250 @@ namespace CodexQuotaWidget
                 _statusDot.Fill = _lastProviderError ? Palette.Red : ((_snapshot == null || _isProviderBusy) ? Palette.Amber : Palette.Teal);
                 UpdateStatusWithTime(eventArgs.Message);
                 UpdateCompactSummary();
+                UpdateEnvironmentProcessText();
             }));
+        }
+
+        private void EnvironmentSnapshotReceived(object sender, EnvironmentSnapshotEventArgs eventArgs)
+        {
+            if (_disposed || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+            {
+                return;
+            }
+
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _environmentSnapshot = eventArgs.Snapshot;
+                string changedSuffix = _environmentSnapshot.ChangedFiles == 1 ? "1 个文件" :
+                    string.Format(CultureInfo.InvariantCulture, "{0} 个文件", _environmentSnapshot.ChangedFiles);
+                _environmentChangesText.Text = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{0}  +{1} -{2}",
+                    changedSuffix,
+                    _environmentSnapshot.AddedLines,
+                    _environmentSnapshot.DeletedLines);
+                _environmentChangesText.Foreground = _environmentSnapshot.DeletedLines > 0
+                    ? Palette.Amber
+                    : (_environmentSnapshot.AddedLines > 0 ? Palette.Teal : Palette.Text);
+                _environmentChangesText.ToolTip = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "变更文件 {0} 个，其中未跟踪 {1} 个；新增 {2} 行，删除 {3} 行",
+                    _environmentSnapshot.ChangedFiles,
+                    _environmentSnapshot.UntrackedFiles,
+                    _environmentSnapshot.AddedLines,
+                    _environmentSnapshot.DeletedLines);
+
+                _environmentRepositoryText.Text = _environmentSnapshot.IsGitRepository
+                    ? "本地 · " + (_environmentSnapshot.RepositoryName ?? "仓库")
+                    : (_environmentSnapshot.RepositoryName ?? "未检测到仓库");
+                _environmentRepositoryText.ToolTip = _environmentSnapshot.RepositoryPath ?? _environmentSnapshot.WorkspacePath;
+                _environmentBranchText.Text = string.IsNullOrWhiteSpace(_environmentSnapshot.BranchName)
+                    ? "—"
+                    : _environmentSnapshot.BranchName;
+                _environmentBranchText.ToolTip = _environmentBranchText.Text;
+
+                if (!_environmentSnapshot.GitAvailable)
+                {
+                    _environmentGitHubText.Text = "Git 不可用";
+                    _environmentGitHubText.Foreground = Palette.Red;
+                }
+                else if (_environmentSnapshot.OriginIsGitHub)
+                {
+                    _environmentGitHubText.Text = _environmentSnapshot.GhAvailable
+                        ? "已连接 · CLI 可用"
+                        : "已连接 · CLI 不可用";
+                    _environmentGitHubText.Foreground = _environmentSnapshot.GhAvailable ? Palette.Teal : Palette.TextMuted;
+                }
+                else if (_environmentSnapshot.HasOrigin)
+                {
+                    _environmentGitHubText.Text = (_environmentSnapshot.OriginHost ?? "远程仓库") +
+                        (_environmentSnapshot.GhAvailable ? " · CLI 可用" : string.Empty);
+                    _environmentGitHubText.Foreground = Palette.Text;
+                }
+                else
+                {
+                    _environmentGitHubText.Text = "未配置 origin";
+                    _environmentGitHubText.Foreground = Palette.TextMuted;
+                }
+
+                _environmentGitHubText.ToolTip = _environmentSnapshot.HasOrigin
+                    ? "仅显示远程主机名，不读取或显示仓库凭据"
+                    : "当前仓库没有 origin 远程地址";
+
+                if (_sessionSnapshot == null)
+                {
+                    _environmentPlanText.Text = "正在关联工作区任务";
+                    _environmentAgentsText.Text = "正在统计";
+                }
+
+                _environmentSourcesText.Text = _environmentSnapshot.HasOrigin
+                    ? "本地 Git · " + (_environmentSnapshot.OriginHost ?? "远程")
+                    : "本地 Git";
+                _environmentSourcesText.ToolTip = "附件与网页来源仅在 Codex 应用内显示";
+                UpdateEnvironmentRefreshAge();
+                UpdateEnvironmentProcessText();
+                _provider.RefreshSessionInfo(
+                    _environmentSnapshot.WorkspacePath,
+                    _environmentSnapshot.RepositoryPath);
+                AdjustHeight();
+            }));
+        }
+
+        private void SessionSnapshotReceived(object sender, CodexSessionSnapshotEventArgs eventArgs)
+        {
+            if (_disposed || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+            {
+                return;
+            }
+
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _sessionSnapshot = eventArgs.Snapshot;
+                if (!string.IsNullOrWhiteSpace(_sessionSnapshot.ErrorMessage))
+                {
+                    _environmentPlanText.Text = "请在 Codex 内查看";
+                    _environmentPlanText.Foreground = Palette.TextMuted;
+                    _environmentPlanText.ToolTip = _sessionSnapshot.ErrorMessage;
+                    _environmentAgentsText.Text = "—";
+                    _environmentAgentsText.Foreground = Palette.TextMuted;
+                }
+                else
+                {
+                    _environmentPlanText.Text = string.IsNullOrWhiteSpace(_sessionSnapshot.TaskTitle)
+                        ? "未命名任务"
+                        : _sessionSnapshot.TaskTitle;
+                    _environmentPlanText.Foreground = Palette.Text;
+                    _environmentPlanText.ToolTip = "按当前工作区最近活动推断 · " +
+                        FormatThreadStatus(_sessionSnapshot.ThreadStatus);
+
+                    if (!_sessionSnapshot.SubagentCountAvailable)
+                    {
+                        _environmentAgentsText.Text = "请在 Codex 内查看";
+                        _environmentAgentsText.Foreground = Palette.TextMuted;
+                        _environmentAgentsText.ToolTip = "当前 Codex 版本未提供兼容的子任务列表";
+                    }
+                    else
+                    {
+                        string countPrefix = _sessionSnapshot.SubagentCountIsLowerBound ? "≥" : string.Empty;
+                        _environmentAgentsText.Text = countPrefix +
+                            _sessionSnapshot.SubagentCount.ToString(CultureInfo.InvariantCulture) + " 个";
+                        if (_sessionSnapshot.ActiveSubagentCount > 0)
+                        {
+                            _environmentAgentsText.Text += " · " +
+                                _sessionSnapshot.ActiveSubagentCount.ToString(CultureInfo.InvariantCulture) + " 运行中";
+                        }
+
+                        _environmentAgentsText.Foreground = _sessionSnapshot.ActiveSubagentCount > 0
+                            ? Palette.Teal
+                            : Palette.Text;
+                        _environmentAgentsText.ToolTip = "仅统计该任务的直接子任务，不读取子任务消息正文";
+                    }
+
+                    string source = FormatThreadSource(_sessionSnapshot.ThreadSource);
+                    if (!string.IsNullOrWhiteSpace(source))
+                    {
+                        string gitSource = _environmentSnapshot != null && _environmentSnapshot.HasOrigin
+                            ? (_environmentSnapshot.OriginHost ?? "Git")
+                            : "本地 Git";
+                        _environmentSourcesText.Text = source + " · " + gitSource;
+                    }
+                }
+
+                UpdateEnvironmentRefreshAge();
+            }));
+        }
+
+        private void UpdateEnvironmentProcessText()
+        {
+            if (_environmentProcessText == null)
+            {
+                return;
+            }
+
+            if (_lastProviderError)
+            {
+                _environmentProcessText.Text = "app-server 重连中";
+                _environmentProcessText.Foreground = Palette.Red;
+            }
+            else if (_snapshot == null || _isProviderBusy)
+            {
+                _environmentProcessText.Text = "app-server 同步中";
+                _environmentProcessText.Foreground = Palette.Amber;
+            }
+            else
+            {
+                _environmentProcessText.Text = "app-server 已连接";
+                _environmentProcessText.Foreground = Palette.Teal;
+            }
+
+            _environmentProcessText.ToolTip = "仅显示 TokenSight 自己维护的 Codex 后台连接";
+        }
+
+        private void UpdateEnvironmentRefreshAge()
+        {
+            DateTime refreshedAt = DateTime.MinValue;
+            bool hasError = false;
+            if (_environmentSnapshot != null)
+            {
+                refreshedAt = _environmentSnapshot.RefreshedAtLocal;
+                hasError = !string.IsNullOrWhiteSpace(_environmentSnapshot.ErrorMessage);
+            }
+
+            if (_sessionSnapshot != null && _sessionSnapshot.RefreshedAtLocal > refreshedAt)
+            {
+                refreshedAt = _sessionSnapshot.RefreshedAtLocal;
+            }
+
+            if (refreshedAt == DateTime.MinValue)
+            {
+                _environmentRefreshText.Text = "正在读取";
+                return;
+            }
+
+            int seconds = Math.Max(0, (int)(DateTime.Now - refreshedAt).TotalSeconds);
+            string age = seconds < 5 ? "刚刚" :
+                (seconds < 60
+                    ? string.Format(CultureInfo.InvariantCulture, "{0} 秒前", seconds)
+                    : string.Format(CultureInfo.InvariantCulture, "{0} 分前", Math.Max(1, seconds / 60)));
+            _environmentRefreshText.Text = (hasError ? "部分失败 · " : "5 秒刷新 · ") + age;
+            _environmentRefreshText.Foreground = hasError ? Palette.Amber : Palette.TextFaint;
+            _environmentRefreshText.ToolTip = refreshedAt.ToString("yyyy-MM-dd HH:mm:ss");
+        }
+
+        private static string FormatThreadStatus(string status)
+        {
+            if (string.Equals(status, "active", StringComparison.OrdinalIgnoreCase)) return "运行中";
+            if (string.Equals(status, "idle", StringComparison.OrdinalIgnoreCase)) return "空闲";
+            if (string.Equals(status, "notLoaded", StringComparison.OrdinalIgnoreCase)) return "已保存";
+            if (string.Equals(status, "systemError", StringComparison.OrdinalIgnoreCase)) return "异常";
+            return "状态未知";
+        }
+
+        private static string FormatThreadSource(string source)
+        {
+            if (string.IsNullOrWhiteSpace(source)) return null;
+            if (source.IndexOf("vscode", StringComparison.OrdinalIgnoreCase) >= 0) return "Codex 应用/IDE";
+            if (source.IndexOf("appServer", StringComparison.OrdinalIgnoreCase) >= 0) return "Codex app-server";
+            if (source.IndexOf("exec", StringComparison.OrdinalIgnoreCase) >= 0) return "Codex exec";
+            if (source.IndexOf("cli", StringComparison.OrdinalIgnoreCase) >= 0) return "Codex CLI";
+            return "Codex";
         }
 
         private void ClockTick(object sender, EventArgs eventArgs)
         {
             _primaryRow.UpdateCountdown();
             _secondaryRow.UpdateCountdown();
+            UpdateEnvironmentRefreshAge();
         }
 
         private void HoverTimerTick(object sender, EventArgs eventArgs)
@@ -906,7 +1300,8 @@ namespace CodexQuotaWidget
         {
             bool hasSecondary = _snapshot != null && _snapshot.Secondary != null;
             bool hasExtras = _extrasText.Visibility == Visibility.Visible;
-            _expandedHeight = BaseExpandedHeight + (hasSecondary ? 87 : 0) + (hasExtras ? 22 : 0);
+            _expandedHeight = BaseExpandedHeight + EnvironmentPanelHeight +
+                (hasSecondary ? 87 : 0) + (hasExtras ? 22 : 0);
             if (!_isCollapsed)
             {
                 SetCollapsedState(false, _isAnimating, true);
@@ -1074,7 +1469,7 @@ namespace CodexQuotaWidget
             menu.Items.Add(_visibilityMenuItem);
 
             Forms.ToolStripMenuItem refreshItem = new Forms.ToolStripMenuItem("立即刷新");
-            refreshItem.Click += delegate { _provider.ForceRefresh(); };
+            refreshItem.Click += delegate { RefreshAllData(); };
             menu.Items.Add(refreshItem);
             menu.Items.Add(new Forms.ToolStripSeparator());
 
@@ -1413,6 +1808,9 @@ namespace CodexQuotaWidget
             SystemEvents.DisplaySettingsChanged -= DisplaySettingsChanged;
             _provider.SnapshotReceived -= ProviderSnapshotReceived;
             _provider.StatusChanged -= ProviderStatusChanged;
+            _provider.SessionSnapshotReceived -= SessionSnapshotReceived;
+            _environmentProvider.SnapshotReceived -= EnvironmentSnapshotReceived;
+            _environmentProvider.Dispose();
             _provider.Dispose();
 
             if (_notifyIcon != null)

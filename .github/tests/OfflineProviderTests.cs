@@ -17,6 +17,9 @@ namespace CodexQuotaWidget
                 RejectsSnapshotsWithoutWindows();
                 BoundsProtocolLines();
                 RejectsUntrustedPathShapes();
+                ParsesEnvironmentChangeStatistics();
+                SanitizesEnvironmentMetadata();
+                ParsesSessionMetadataWithoutTurns();
                 Console.WriteLine("All offline provider tests passed.");
                 return 0;
             }
@@ -128,6 +131,122 @@ namespace CodexQuotaWidget
             AssertEqual(false, (bool)pathMethod.Invoke(null, new object[] { @"C:codex.exe" }), "drive-relative path");
             AssertEqual(false, (bool)pathMethod.Invoke(null, new object[] { @"\\server\share\codex.exe" }), "UNC path");
             AssertEqual(true, (bool)pathMethod.Invoke(null, new object[] { @"C:\Tools\codex.exe" }), "local absolute path");
+        }
+
+        private static void ParsesEnvironmentChangeStatistics()
+        {
+            int changedFiles;
+            int untrackedFiles;
+            EnvironmentInfoProvider.ParseStatusPorcelain(
+                " M src/WidgetWindow.cs\r\nA  VERSION\n?? CHANGELOG.md\r\n",
+                out changedFiles,
+                out untrackedFiles);
+            AssertEqual(3, changedFiles, "environment changed files");
+            AssertEqual(1, untrackedFiles, "environment untracked files");
+
+            int addedLines;
+            int deletedLines;
+            EnvironmentInfoProvider.ParseNumStat(
+                "12\t3\tsrc/WidgetWindow.cs\r\n-\t-\tdist/icon.png\n8\t0\tREADME.md\r\n",
+                out addedLines,
+                out deletedLines);
+            AssertEqual(20, addedLines, "environment added lines");
+            AssertEqual(3, deletedLines, "environment deleted lines");
+
+            EnvironmentInfoProvider.ParseNumStat(
+                "2147483647\t1\tlarge-a.txt\n1\t2147483647\tlarge-b.txt\n",
+                out addedLines,
+                out deletedLines);
+            AssertEqual(int.MaxValue, addedLines, "environment added line saturation");
+            AssertEqual(int.MaxValue, deletedLines, "environment deleted line saturation");
+        }
+
+        private static void SanitizesEnvironmentMetadata()
+        {
+            AssertEqual(
+                "github.com",
+                EnvironmentInfoProvider.ParseOriginHost("https://secret@github.com/owner/repo.git"),
+                "https origin host");
+            AssertEqual(
+                "github.com",
+                EnvironmentInfoProvider.ParseOriginHost("git@github.com:owner/repo.git"),
+                "scp origin host");
+            AssertEqual(
+                "example.com",
+                EnvironmentInfoProvider.ParseOriginHost("ssh://git@example.com/owner/repo.git"),
+                "ssh origin host");
+            AssertEqual(
+                null,
+                EnvironmentInfoProvider.ParseOriginHost(@"C:\work\local-repo"),
+                "local origin host");
+            AssertEqual(
+                "feature/environment",
+                EnvironmentInfoProvider.NormalizeBranchName("feature/environment\r\nignored"),
+                "environment branch first line");
+            AssertEqual(
+                "—",
+                EnvironmentInfoProvider.NormalizeBranchName("\r\n"),
+                "environment empty branch");
+        }
+
+        private static void ParsesSessionMetadataWithoutTurns()
+        {
+            IDictionary<string, object> root = JsonHelpers.Dictionary(
+                "id", "root-1",
+                "sessionId", "session-1",
+                "name", "TokenSight\u0007 v2.0",
+                "source", "appServer",
+                "status", JsonHelpers.Dictionary("type", "active"));
+            IDictionary<string, object> child = JsonHelpers.Dictionary(
+                "id", "child-1",
+                "sessionId", "session-1",
+                "parentThreadId", "root-1",
+                "source", "subAgent",
+                "status", JsonHelpers.Dictionary("type", "active"));
+            IDictionary<string, object> result = JsonHelpers.Dictionary(
+                "data", new object[] { root },
+                "nextCursor", null);
+
+            MethodInfo parseMethod = typeof(CodexQuotaProvider).GetMethod(
+                "TryParseSessionSnapshot",
+                BindingFlags.Static | BindingFlags.NonPublic);
+            if (parseMethod == null)
+            {
+                throw new InvalidOperationException("TryParseSessionSnapshot was not found.");
+            }
+
+            object[] arguments = { result, null };
+            bool success = (bool)parseMethod.Invoke(null, arguments);
+            AssertEqual(true, success, "session metadata parse result");
+            CodexSessionSnapshot snapshot = arguments[1] as CodexSessionSnapshot;
+            if (snapshot == null)
+            {
+                throw new InvalidOperationException("Session metadata parser returned no snapshot.");
+            }
+
+            AssertEqual("TokenSight v2.0", snapshot.TaskTitle, "session title control character removal");
+            AssertEqual("root-1", snapshot.ThreadId, "session thread id");
+            AssertEqual("appServer", snapshot.ThreadSource, "session source");
+            AssertEqual("active", snapshot.ThreadStatus, "session status");
+            AssertEqual(false, snapshot.SubagentCountAvailable, "session child count initially unavailable");
+
+            MethodInfo childParseMethod = typeof(CodexQuotaProvider).GetMethod(
+                "TryParseSubagentSnapshot",
+                BindingFlags.Static | BindingFlags.NonPublic);
+            if (childParseMethod == null)
+            {
+                throw new InvalidOperationException("TryParseSubagentSnapshot was not found.");
+            }
+
+            IDictionary<string, object> childResult = JsonHelpers.Dictionary(
+                "data", new object[] { child },
+                "nextCursor", null);
+            bool childSuccess = (bool)childParseMethod.Invoke(null, new object[] { childResult, snapshot });
+            AssertEqual(true, childSuccess, "session child metadata parse result");
+            AssertEqual(true, snapshot.SubagentCountAvailable, "session child count available");
+            AssertEqual(1, snapshot.SubagentCount, "session child count");
+            AssertEqual(1, snapshot.ActiveSubagentCount, "session active child count");
+            AssertEqual(false, snapshot.SubagentCountIsLowerBound, "session child count completeness");
         }
 
         private static QuotaSnapshot Parse(IDictionary<string, object> result, bool expectedSuccess)
