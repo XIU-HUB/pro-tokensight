@@ -21,6 +21,8 @@ concurrency:
 jobs:
   analyze:
     name: Analyze C#
+    # Code scanning is available without GitHub Code Security once the repository is public.
+    if: ${{ github.event.repository.visibility == 'public' }}
     runs-on: windows-2022
     timeout-minutes: 20
     permissions:
