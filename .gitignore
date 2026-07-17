@@ -1,0 +1,14 @@
+# Local Codex metadata
+.agents/
+.codex/
+
+# Build and test scratch files
+.test-build/
+.vs/
+bin/
+obj/
+*.user
+*.suo
+
+# Temporary UI captures
+.ui-*.png
