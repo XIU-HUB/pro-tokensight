@@ -11,6 +11,7 @@ namespace CodexQuotaWidget
     internal sealed class CodexQuotaProvider : IDisposable
     {
         private const int InitializeRequestId = 1;
+        private const int MaxProtocolLineChars = 1024 * 1024;
         private readonly object _sync = new object();
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
         private readonly Timer _maintenanceTimer;
@@ -327,9 +328,21 @@ namespace CodexQuotaWidget
             Process process = (Process)state;
             try
             {
-                string line;
-                while (!_stopping && (line = process.StandardOutput.ReadLine()) != null)
+                while (!_stopping)
                 {
+                    string line;
+                    bool lineTooLong;
+                    if (!TryReadProtocolLine(process.StandardOutput, out line, out lineTooLong))
+                    {
+                        break;
+                    }
+
+                    if (lineTooLong)
+                    {
+                        Disconnect(process, "Codex 协议消息过大，正在重新连接…", true);
+                        return;
+                    }
+
                     if (line.Length == 0)
                     {
                         continue;
@@ -352,13 +365,68 @@ namespace CodexQuotaWidget
             }
         }
 
+        private static bool TryReadProtocolLine(StreamReader reader, out string line, out bool lineTooLong)
+        {
+            line = null;
+            lineTooLong = false;
+            StringBuilder builder = new StringBuilder(Math.Min(4096, MaxProtocolLineChars));
+
+            while (true)
+            {
+                int value = reader.Read();
+                if (value < 0)
+                {
+                    if (builder.Length == 0)
+                    {
+                        return false;
+                    }
+
+                    line = builder.ToString();
+                    return true;
+                }
+
+                char character = (char)value;
+                if (character == '\n')
+                {
+                    if (builder.Length > 0 && builder[builder.Length - 1] == '\r')
+                    {
+                        builder.Length--;
+                    }
+
+                    line = builder.ToString();
+                    return true;
+                }
+
+                if (builder.Length >= MaxProtocolLineChars)
+                {
+                    lineTooLong = true;
+                    return true;
+                }
+
+                builder.Append(character);
+            }
+        }
+
         private void DrainErrors(object state)
         {
             Process process = (Process)state;
             try
             {
-                while (!_stopping && process.StandardError.ReadLine() != null)
+                while (!_stopping)
                 {
+                    string ignoredLine;
+                    bool lineTooLong;
+                    if (!TryReadProtocolLine(process.StandardError, out ignoredLine, out lineTooLong))
+                    {
+                        break;
+                    }
+
+                    if (lineTooLong)
+                    {
+                        Disconnect(process, "Codex 错误输出消息过大，正在重新连接…", true);
+                        return;
+                    }
+
                     // Deliberately discard stderr so authentication details can never reach the UI or a log.
                 }
             }
@@ -751,56 +819,73 @@ namespace CodexQuotaWidget
         private static LaunchInfo ResolveLaunchInfo()
         {
             string overridePath = Environment.GetEnvironmentVariable("CODEX_QUOTA_CODEX_PATH");
-            LaunchInfo overrideLaunch = ResolveCandidate(overridePath);
-            if (overrideLaunch != null)
+            if (!string.IsNullOrWhiteSpace(overridePath))
             {
+                LaunchInfo overrideLaunch = ResolveCandidate(overridePath);
+                if (overrideLaunch == null)
+                {
+                    throw new InvalidOperationException(
+                        "CODEX_QUOTA_CODEX_PATH must reference an existing local absolute .exe, .cmd, or .bat file.");
+                }
+
                 return overrideLaunch;
             }
 
-            string pathValue = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
-            string[] pathEntries = pathValue.Split(new char[] { Path.PathSeparator }, StringSplitOptions.RemoveEmptyEntries);
-            foreach (string rawEntry in pathEntries)
-            {
-                string entry = rawEntry.Trim().Trim('"');
-                if (entry.Length == 0)
-                {
-                    continue;
-                }
-
-                string commandPath = Path.Combine(entry, "codex.cmd");
-                if (File.Exists(commandPath))
-                {
-                    string native = FindNpmNativeExecutable(entry);
-                    if (native != null)
-                    {
-                        return new LaunchInfo(native, "app-server --stdio");
-                    }
-
-                    return CreateCommandLaunch(commandPath);
-                }
-
-                string executablePath = Path.Combine(entry, "codex.exe");
-                if (File.Exists(executablePath))
-                {
-                    return new LaunchInfo(executablePath, "app-server --stdio");
-                }
-            }
-
             string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-            string npmRoot = string.IsNullOrEmpty(appData) ? null : Path.Combine(appData, "npm");
+            string npmRoot = NormalizeAbsoluteDirectory(
+                string.IsNullOrEmpty(appData) ? null : Path.Combine(appData, "npm"));
             string npmNative = FindNpmNativeExecutable(npmRoot);
             if (npmNative != null)
             {
                 return new LaunchInfo(npmNative, "app-server --stdio");
             }
 
-            string commandProcessor = Environment.GetEnvironmentVariable("COMSPEC");
-            if (string.IsNullOrEmpty(commandProcessor))
+            string pathValue = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+            string[] pathEntries = pathValue.Split(new char[] { Path.PathSeparator }, StringSplitOptions.RemoveEmptyEntries);
+            List<string> absolutePathEntries = new List<string>();
+            foreach (string rawEntry in pathEntries)
             {
-                commandProcessor = "cmd.exe";
+                string entry = NormalizeAbsoluteDirectory(rawEntry);
+                if (entry != null)
+                {
+                    absolutePathEntries.Add(entry);
+                }
             }
 
-            return new LaunchInfo(commandProcessor, "/d /s /c \"codex app-server --stdio\"");
+            foreach (string entry in absolutePathEntries)
+            {
+                string commandPath = Path.Combine(entry, "codex.cmd");
+                if (!File.Exists(commandPath))
+                {
+                    continue;
+                }
+
+                string native = FindNpmNativeExecutable(entry);
+                if (native != null)
+                {
+                    return new LaunchInfo(native, "app-server --stdio");
+                }
+            }
+
+            foreach (string entry in absolutePathEntries)
+            {
+                LaunchInfo executableLaunch = ResolveCandidate(Path.Combine(entry, "codex.exe"));
+                if (executableLaunch != null)
+                {
+                    return executableLaunch;
+                }
+            }
+
+            foreach (string entry in absolutePathEntries)
+            {
+                LaunchInfo commandLaunch = ResolveCandidate(Path.Combine(entry, "codex.cmd"));
+                if (commandLaunch != null)
+                {
+                    return commandLaunch;
+                }
+            }
+
+            throw new FileNotFoundException("A trusted Codex executable could not be resolved.");
         }
 
         private static LaunchInfo ResolveCandidate(string candidate)
@@ -813,38 +898,87 @@ namespace CodexQuotaWidget
             string fullPath;
             try
             {
-                fullPath = Path.GetFullPath(Environment.ExpandEnvironmentVariables(candidate.Trim().Trim('"')));
+                string expanded = Environment.ExpandEnvironmentVariables(candidate.Trim().Trim('"'));
+                if (!IsLocalAbsolutePath(expanded))
+                {
+                    return null;
+                }
+
+                fullPath = Path.GetFullPath(expanded);
             }
             catch
             {
                 return null;
             }
 
-            if (!File.Exists(fullPath))
+            if (!IsLocalAbsolutePath(fullPath) || !File.Exists(fullPath))
             {
                 return null;
             }
 
-            if (string.Equals(Path.GetExtension(fullPath), ".cmd", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(Path.GetExtension(fullPath), ".bat", StringComparison.OrdinalIgnoreCase))
+            string extension = Path.GetExtension(fullPath);
+            if (string.Equals(extension, ".cmd", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(extension, ".bat", StringComparison.OrdinalIgnoreCase))
             {
                 string native = FindNpmNativeExecutable(Path.GetDirectoryName(fullPath));
                 return native != null ? new LaunchInfo(native, "app-server --stdio") : CreateCommandLaunch(fullPath);
             }
 
-            return new LaunchInfo(fullPath, "app-server --stdio");
+            return string.Equals(extension, ".exe", StringComparison.OrdinalIgnoreCase)
+                ? new LaunchInfo(fullPath, "app-server --stdio")
+                : null;
         }
 
         private static LaunchInfo CreateCommandLaunch(string commandPath)
         {
-            string commandProcessor = Environment.GetEnvironmentVariable("COMSPEC");
-            if (string.IsNullOrEmpty(commandProcessor))
+            string systemDirectory = NormalizeAbsoluteDirectory(
+                Environment.GetFolderPath(Environment.SpecialFolder.System));
+            if (systemDirectory == null)
             {
-                commandProcessor = "cmd.exe";
+                return null;
+            }
+
+            string commandProcessor = Path.Combine(systemDirectory, "cmd.exe");
+            if (!File.Exists(commandProcessor))
+            {
+                return null;
             }
 
             string escaped = commandPath.Replace("\"", "\"\"");
             return new LaunchInfo(commandProcessor, "/d /s /c \"\"" + escaped + "\" app-server --stdio\"");
+        }
+
+        private static string NormalizeAbsoluteDirectory(string candidate)
+        {
+            if (string.IsNullOrWhiteSpace(candidate))
+            {
+                return null;
+            }
+
+            try
+            {
+                string expanded = Environment.ExpandEnvironmentVariables(candidate.Trim().Trim('"'));
+                if (!IsLocalAbsolutePath(expanded))
+                {
+                    return null;
+                }
+
+                string fullPath = Path.GetFullPath(expanded);
+                return IsLocalAbsolutePath(fullPath) && Directory.Exists(fullPath) ? fullPath : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static bool IsLocalAbsolutePath(string path)
+        {
+            return !string.IsNullOrEmpty(path) &&
+                path.Length >= 3 &&
+                char.IsLetter(path[0]) &&
+                path[1] == Path.VolumeSeparatorChar &&
+                (path[2] == Path.DirectorySeparatorChar || path[2] == Path.AltDirectorySeparatorChar);
         }
 
         private static string FindNpmNativeExecutable(string npmRoot)

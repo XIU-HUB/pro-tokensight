@@ -21,6 +21,15 @@
 
 折叠条会显示当前套餐、所有额度窗口中的最低剩余百分比和同步状态。从折叠条开始拖动时，小工具会先展开再跟随鼠标移动。
 
+## 隐私、安全与项目声明
+
+- 本项目自身不实现对外网络请求，只通过本机启动的 `codex app-server` 获取额度信息；Codex CLI 或 Codex 桌面端自身的登录、网络通信和数据处理仍遵循其各自的服务条款与隐私政策。
+- 小工具不会读取、保存或记录 Codex 登录令牌。它只在 `%LOCALAPPDATA%\CodexQuotaWidget\settings.json` 保存窗口位置和“始终置顶”状态；启用开机启动时，会在当前用户的 Windows `Run` 注册表项中登记程序路径。两处均不保存额度响应或账号凭据。
+- 窗口会直接显示套餐、额度百分比、重置时间以及可能存在的附加额度余额。屏幕共享、直播或截图前请隐藏或退出小工具，以免无意披露账号用量信息。
+- 本项目是社区维护的非官方工具，与 OpenAI 无隶属、授权、背书或赞助关系。Codex 和 OpenAI 是其各自权利人的商标。
+
+如果发现安全漏洞，请按照 [`SECURITY.md`](SECURITY.md) 通过私密渠道报告，不要在公开 Issue 中提交令牌、完整环境变量、原始 `app-server` 响应或其他敏感信息。
+
 ## 随 Codex 自动启动
 
 `CodexQuotaWidget.exe --launch-codex` 会通过 Windows 稳定的 Codex 应用 ID 启动桌面端，然后运行额度小工具。小工具已有单实例保护，重复点击不会产生多个实例。
@@ -52,6 +61,14 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Clean
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\test.ps1
 ```
+
+### 从源码构建与验证
+
+建议从可信来源获取源码、检查变更后在本机运行 `build.ps1 -Clean`。构建结果位于 `dist` 目录；当前仓库附带的预编译 EXE 未进行 Authenticode 签名，Windows SmartScreen 因此可能显示未知发布者提示。对来源或完整性有疑问时，请不要绕过系统警告，改为自行从已检查的源码构建。
+
+`test.ps1` 会连接当前用户已经登录的本机 Codex 服务执行真实协议烟测，不适合在含有未知脚本的环境或共享 CI 凭据中运行。提交构建或测试日志前请先脱敏。
+
+本项目采用 [MIT License](LICENSE)。
 
 ## 常见问题
 

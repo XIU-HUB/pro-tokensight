@@ -4,11 +4,54 @@
 
 # Build and test scratch files
 .test-build/
+.ci-test-build/
+dist/*.next.exe
+dist/*.running-old.exe
 .vs/
 bin/
 obj/
+TestResults/
+coverage/
+coverage.*
 *.user
 *.suo
+
+# Environment and user-local configuration
+.env
+.env.*
+!.env.example
+*.local
+*.user.config
+appsettings.local.json
+settings.local.json
+secrets.json
+credentials.json
+.secrets/
+
+# Certificates, signing keys, and private key stores
+*.pfx
+*.p12
+*.pem
+*.key
+*.ppk
+*.snk
+*.cer
+*.crt
+*.der
+*.jks
+*.keystore
+*.kdbx
+id_rsa*
+id_ed25519*
+
+# Logs, traces, and crash dumps
+*.log
+*.trace
+*.dmp
+*.dump
+*.mdmp
+logs/
+CrashDumps/
 
 # Temporary UI captures
 .ui-*.png

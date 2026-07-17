@@ -46,13 +46,10 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 try {
-    $stdoutPath = Join-Path $testRoot 'stdout.txt'
-    $stderrPath = Join-Path $testRoot 'stderr.txt'
-    $testProcess = Start-Process -FilePath $testExe -Wait -PassThru -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
-    if (Test-Path -LiteralPath $stdoutPath) { Get-Content -LiteralPath $stdoutPath }
-    if (Test-Path -LiteralPath $stderrPath) { Get-Content -LiteralPath $stderrPath | ForEach-Object { Write-Warning $_ } }
-    if ($testProcess.ExitCode -ne 0) {
-        throw "Provider smoke test failed with exit code $($testProcess.ExitCode)"
+    & $testExe
+    $testExitCode = $LASTEXITCODE
+    if ($testExitCode -ne 0) {
+        throw "Provider smoke test failed with exit code $testExitCode"
     }
 } finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
