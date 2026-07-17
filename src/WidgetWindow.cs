@@ -22,11 +22,14 @@ namespace CodexQuotaWidget
         private const double BaseExpandedHeight = 234;
         private const double CollapsedWidth = 240;
         private const double CollapsedHeight = 89;
+        private const double WorkAreaMargin = 8;
+        private const int HoverPollMilliseconds = 25;
         private const int TransitionMilliseconds = 160;
 
         private readonly CodexQuotaProvider _provider;
         private readonly WidgetSettings _settings;
         private readonly DispatcherTimer _clockTimer;
+        private readonly DispatcherTimer _hoverTimer;
         private readonly QuotaRow _primaryRow;
         private readonly QuotaRow _secondaryRow;
         private readonly TextBlock _planText;
@@ -61,10 +64,15 @@ namespace CodexQuotaWidget
         private bool _isCollapsed;
         private bool _isAnimating;
         private bool _isDragging;
+        private bool _suppressHoverTransitions;
         private bool _lastProviderError;
         private bool _isProviderBusy = true;
+        private bool _hasCompactPosition;
         private int _transitionVersion;
+        private int _hoverReconcileVersion;
         private double _expandedHeight = BaseExpandedHeight;
+        private double _compactLeft;
+        private double _compactTop;
 
         public WidgetWindow(CodexQuotaProvider provider, WidgetSettings settings)
         {
@@ -72,10 +80,11 @@ namespace CodexQuotaWidget
             _settings = settings;
 
             Title = "Codex 额度";
-            Width = ExpandedWidth;
-            Height = BaseExpandedHeight;
+            Width = CollapsedWidth;
+            Height = CollapsedHeight;
             MinWidth = CollapsedWidth;
             MinHeight = CollapsedHeight;
+            WindowStartupLocation = WindowStartupLocation.Manual;
             WindowStyle = WindowStyle.None;
             ResizeMode = ResizeMode.NoResize;
             AllowsTransparency = true;
@@ -84,6 +93,18 @@ namespace CodexQuotaWidget
             Topmost = settings.AlwaysOnTop;
             SnapsToDevicePixels = true;
             UseLayoutRounding = true;
+
+            if (settings.HasPosition && IsFinite(settings.Left) && IsFinite(settings.Top))
+            {
+                Left = settings.Left;
+                Top = settings.Top;
+            }
+            else
+            {
+                Rect workArea = SystemParameters.WorkArea;
+                Left = workArea.Right - CollapsedWidth - 18;
+                Top = workArea.Bottom - CollapsedHeight - 18;
+            }
 
             Border shell = new Border();
             shell.Background = Palette.Window;
@@ -162,12 +183,18 @@ namespace CodexQuotaWidget
             _clockTimer.Tick += ClockTick;
             _clockTimer.Start();
 
+            _hoverTimer = new DispatcherTimer(DispatcherPriority.Input);
+            _hoverTimer.Interval = TimeSpan.FromMilliseconds(HoverPollMilliseconds);
+            _hoverTimer.Tick += HoverTimerTick;
+
             Loaded += WindowLoaded;
             Closing += WindowClosing;
             MouseEnter += WindowMouseEnter;
             MouseLeave += WindowMouseLeave;
             MouseLeftButtonDown += WindowMouseLeftButtonDown;
             SystemEvents.DisplaySettingsChanged += DisplaySettingsChanged;
+            _isCollapsed = true;
+            ApplyCollapsedLayout(true);
             CreateTrayIcon();
             UpdateTopmostVisual();
         }
@@ -475,8 +502,11 @@ namespace CodexQuotaWidget
 
         private void WindowLoaded(object sender, RoutedEventArgs eventArgs)
         {
+            Width = CollapsedWidth;
+            Height = CollapsedHeight;
+            _isCollapsed = true;
             ApplySavedPosition();
-            SetCollapsedState(!ShouldExpandForCursor(), false);
+            SetCollapsedState(!ShouldExpandForCursor(), false, true);
             _provider.Start();
         }
 
@@ -490,16 +520,19 @@ namespace CodexQuotaWidget
             else
             {
                 Rect workArea = SystemParameters.WorkArea;
-                Left = workArea.Right - ExpandedWidth - 18;
-                Top = workArea.Bottom - _expandedHeight - 18;
+                Left = workArea.Right - CollapsedWidth - 18;
+                Top = workArea.Bottom - CollapsedHeight - 18;
             }
 
-            ClampToCurrentMonitor();
+            Rect currentWorkArea = GetCurrentWorkArea();
+            SetCompactPosition(Left, Top, currentWorkArea);
+            Left = _compactLeft;
+            Top = _compactTop;
         }
 
         private void WindowMouseEnter(object sender, MouseEventArgs eventArgs)
         {
-            if (!_isDragging)
+            if (!_isDragging && !_suppressHoverTransitions && IsCursorInsideWindow())
             {
                 SetCollapsedState(false, true);
             }
@@ -507,7 +540,12 @@ namespace CodexQuotaWidget
 
         private void WindowMouseLeave(object sender, MouseEventArgs eventArgs)
         {
-            if (_disposed || _isDragging || !IsVisible)
+            if (_disposed || _isDragging || _suppressHoverTransitions || !IsVisible)
+            {
+                return;
+            }
+
+            if (IsCursorInsideWindow())
             {
                 return;
             }
@@ -535,11 +573,12 @@ namespace CodexQuotaWidget
             }
             finally
             {
+                CaptureCompactPositionAfterDrag();
                 SetCollapsedState(false, false, true);
-                ClampToCurrentMonitor();
                 SavePosition();
                 _isDragging = false;
-                if (!IsMouseOver)
+                UpdateHoverTimer();
+                if (!IsCursorInsideWindow())
                 {
                     SetCollapsedState(true, true);
                 }
@@ -565,27 +604,43 @@ namespace CodexQuotaWidget
 
             double currentWidth = IsFinite(Width) && Width > 0 ? Width : ActualWidth;
             double currentHeight = IsFinite(Height) && Height > 0 ? Height : ActualHeight;
+            double currentLeft = IsFinite(Left) ? Left : 0;
+            double currentTop = IsFinite(Top) ? Top : 0;
+            Rect workArea = GetCurrentWorkArea();
             int transitionVersion = ++_transitionVersion;
 
             BeginAnimation(WidthProperty, null);
             BeginAnimation(HeightProperty, null);
             Width = currentWidth;
             Height = currentHeight;
+            Left = currentLeft;
+            Top = currentTop;
             _isAnimating = false;
             _isCollapsed = collapsed;
+            UpdateHoverTimer();
 
             ApplyCollapsedLayout(collapsed);
 
-            Rect workArea = GetCurrentWorkArea();
+            if (!_hasCompactPosition)
+            {
+                SetCompactPosition(currentLeft, currentTop, workArea);
+            }
+
             double targetWidth = collapsed ? CollapsedWidth : GetFittingExpandedWidth(workArea);
             double targetHeight = collapsed ? CollapsedHeight : GetFittingExpandedHeight(workArea);
-            bool shouldAnimate = animate && IsVisible && SystemParameters.ClientAreaAnimation;
+            double targetLeft = _compactLeft;
+            double targetTop = _compactTop;
+            ClampPosition(workArea, targetWidth, targetHeight, ref targetLeft, ref targetTop);
+            bool positionChanges = Math.Abs(currentLeft - targetLeft) >= 0.5 ||
+                                   Math.Abs(currentTop - targetTop) >= 0.5;
+            bool shouldAnimate = animate && IsVisible && SystemParameters.ClientAreaAnimation && !positionChanges;
             if (!shouldAnimate ||
-                (Math.Abs(currentWidth - targetWidth) < 0.5 && Math.Abs(currentHeight - targetHeight) < 0.5))
+                (Math.Abs(currentWidth - targetWidth) < 0.5 &&
+                 Math.Abs(currentHeight - targetHeight) < 0.5 &&
+                 Math.Abs(currentLeft - targetLeft) < 0.5 &&
+                 Math.Abs(currentTop - targetTop) < 0.5))
             {
-                Width = targetWidth;
-                Height = targetHeight;
-                ClampToCurrentMonitor();
+                ApplyDirectBounds(collapsed, targetLeft, targetTop, targetWidth, targetHeight);
                 return;
             }
 
@@ -599,6 +654,7 @@ namespace CodexQuotaWidget
             DoubleAnimation heightAnimation = new DoubleAnimation(currentHeight, targetHeight, duration);
             heightAnimation.EasingFunction = easing;
             heightAnimation.FillBehavior = FillBehavior.Stop;
+
             heightAnimation.Completed += delegate
             {
                 if (_disposed || transitionVersion != _transitionVersion)
@@ -610,6 +666,8 @@ namespace CodexQuotaWidget
                 BeginAnimation(HeightProperty, null);
                 Width = targetWidth;
                 Height = targetHeight;
+                Left = targetLeft;
+                Top = targetTop;
                 _isAnimating = false;
                 ClampToCurrentMonitor();
             };
@@ -617,6 +675,64 @@ namespace CodexQuotaWidget
             _isAnimating = true;
             BeginAnimation(WidthProperty, widthAnimation, HandoffBehavior.SnapshotAndReplace);
             BeginAnimation(HeightProperty, heightAnimation, HandoffBehavior.SnapshotAndReplace);
+        }
+
+        private void ApplyDirectBounds(bool collapsed, double targetLeft, double targetTop, double targetWidth, double targetHeight)
+        {
+            _suppressHoverTransitions = true;
+            try
+            {
+                if (collapsed)
+                {
+                    Width = targetWidth;
+                    Height = targetHeight;
+                    Left = targetLeft;
+                    Top = targetTop;
+                    _compactLeft = targetLeft;
+                    _compactTop = targetTop;
+                    _hasCompactPosition = true;
+                }
+                else
+                {
+                    Left = targetLeft;
+                    Top = targetTop;
+                    Width = targetWidth;
+                    Height = targetHeight;
+                }
+            }
+            finally
+            {
+                _suppressHoverTransitions = false;
+            }
+
+            ScheduleHoverReconciliation();
+        }
+
+        private void ScheduleHoverReconciliation()
+        {
+            int reconcileVersion = ++_hoverReconcileVersion;
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate
+            {
+                if (reconcileVersion != _hoverReconcileVersion)
+                {
+                    return;
+                }
+
+                if (_disposed || _isDragging || !IsVisible)
+                {
+                    return;
+                }
+
+                bool cursorInside = IsCursorInsideWindow();
+                if (_isCollapsed && cursorInside)
+                {
+                    SetCollapsedState(false, true);
+                }
+                else if (!_isCollapsed && !cursorInside)
+                {
+                    SetCollapsedState(true, true);
+                }
+            }));
         }
 
         private void ApplyCollapsedLayout(bool collapsed)
@@ -721,6 +837,36 @@ namespace CodexQuotaWidget
         {
             _primaryRow.UpdateCountdown();
             _secondaryRow.UpdateCountdown();
+        }
+
+        private void HoverTimerTick(object sender, EventArgs eventArgs)
+        {
+            if (_disposed || !IsVisible || _isCollapsed || _isDragging)
+            {
+                UpdateHoverTimer();
+                return;
+            }
+
+            if (!IsCursorInsideWindow())
+            {
+                SetCollapsedState(true, true);
+            }
+        }
+
+        private void UpdateHoverTimer()
+        {
+            bool shouldRun = !_disposed && IsVisible && !_isCollapsed && !_isDragging;
+            if (shouldRun)
+            {
+                if (!_hoverTimer.IsEnabled)
+                {
+                    _hoverTimer.Start();
+                }
+            }
+            else
+            {
+                _hoverTimer.Stop();
+            }
         }
 
         private void UpdateExtras()
@@ -857,6 +1003,7 @@ namespace CodexQuotaWidget
             {
                 SetCollapsedState(!ShouldExpandForCursor(), false);
                 Show();
+                UpdateHoverTimer();
             }
             else if (IsMouseOver)
             {
@@ -1006,27 +1153,88 @@ namespace CodexQuotaWidget
 
         private void SavePosition()
         {
-            if (!IsFinite(Left) || !IsFinite(Top))
+            if (!_hasCompactPosition && IsFinite(Left) && IsFinite(Top))
+            {
+                SetCompactPosition(Left, Top, GetCurrentWorkArea());
+            }
+
+            if (!_hasCompactPosition || !IsFinite(_compactLeft) || !IsFinite(_compactTop))
             {
                 return;
             }
 
             _settings.HasPosition = true;
-            _settings.Left = Left;
-            _settings.Top = Top;
+            _settings.Left = _compactLeft;
+            _settings.Top = _compactTop;
             _settings.AlwaysOnTop = Topmost;
             WidgetSettingsStore.Save(_settings);
+        }
+
+        private void CaptureCompactPositionAfterDrag()
+        {
+            if (!IsFinite(Left) || !IsFinite(Top))
+            {
+                return;
+            }
+
+            Rect workArea = GetCurrentWorkArea();
+            double expandedWidth = GetFittingExpandedWidth(workArea);
+            double expandedHeight = GetFittingExpandedHeight(workArea);
+            double maxExpandedLeft = Math.Max(
+                workArea.Left + WorkAreaMargin,
+                workArea.Right - expandedWidth - WorkAreaMargin);
+            double maxExpandedTop = Math.Max(
+                workArea.Top + WorkAreaMargin,
+                workArea.Bottom - expandedHeight - WorkAreaMargin);
+            bool alignRight = Left >= maxExpandedLeft - 1;
+            bool alignBottom = Top >= maxExpandedTop - 1;
+
+            double expandedLeft = Left;
+            double expandedTop = Top;
+            ClampPosition(workArea, expandedWidth, expandedHeight, ref expandedLeft, ref expandedTop);
+
+            double compactLeft = alignRight
+                ? workArea.Right - CollapsedWidth - WorkAreaMargin
+                : expandedLeft;
+            double compactTop = alignBottom
+                ? workArea.Bottom - CollapsedHeight - WorkAreaMargin
+                : expandedTop;
+            SetCompactPosition(compactLeft, compactTop, workArea);
+        }
+
+        private void SetCompactPosition(double left, double top, Rect workArea)
+        {
+            ClampPosition(workArea, CollapsedWidth, CollapsedHeight, ref left, ref top);
+            _compactLeft = left;
+            _compactTop = top;
+            _hasCompactPosition = true;
         }
 
         private void ClampToCurrentMonitor()
         {
             Rect workArea = GetCurrentWorkArea();
-            double minLeft = workArea.Left + 8;
-            double minTop = workArea.Top + 8;
-            double maxLeft = workArea.Right - GetFittingExpandedWidth(workArea) - 8;
-            double maxTop = workArea.Bottom - GetFittingExpandedHeight(workArea) - 8;
-            Left = Math.Max(minLeft, Math.Min(Math.Max(minLeft, maxLeft), Left));
-            Top = Math.Max(minTop, Math.Min(Math.Max(minTop, maxTop), Top));
+            double width = _isCollapsed ? CollapsedWidth : GetFittingExpandedWidth(workArea);
+            double height = _isCollapsed ? CollapsedHeight : GetFittingExpandedHeight(workArea);
+            double left = _isCollapsed && _hasCompactPosition ? _compactLeft : Left;
+            double top = _isCollapsed && _hasCompactPosition ? _compactTop : Top;
+            ClampPosition(workArea, width, height, ref left, ref top);
+            Left = left;
+            Top = top;
+
+            if (_isCollapsed)
+            {
+                SetCompactPosition(left, top, workArea);
+            }
+        }
+
+        private static void ClampPosition(Rect workArea, double width, double height, ref double left, ref double top)
+        {
+            double minLeft = workArea.Left + WorkAreaMargin;
+            double minTop = workArea.Top + WorkAreaMargin;
+            double maxLeft = Math.Max(minLeft, workArea.Right - width - WorkAreaMargin);
+            double maxTop = Math.Max(minTop, workArea.Bottom - height - WorkAreaMargin);
+            left = Math.Max(minLeft, Math.Min(maxLeft, left));
+            top = Math.Max(minTop, Math.Min(maxTop, top));
         }
 
         private static double GetFittingExpandedWidth(Rect workArea)
@@ -1039,6 +1247,32 @@ namespace CodexQuotaWidget
         {
             double available = Math.Max(CollapsedHeight, workArea.Height - 16);
             return Math.Min(_expandedHeight, available);
+        }
+
+        private bool IsCursorInsideWindow()
+        {
+            NativePoint cursor;
+            if (!GetCursorPos(out cursor))
+            {
+                return IsMouseOver;
+            }
+
+            try
+            {
+                IntPtr window = new WindowInteropHelper(this).Handle;
+                NativeRect windowRect;
+                if (window == IntPtr.Zero || !GetWindowRect(window, out windowRect))
+                {
+                    return IsMouseOver;
+                }
+
+                return cursor.X >= windowRect.Left && cursor.X < windowRect.Right &&
+                       cursor.Y >= windowRect.Top && cursor.Y < windowRect.Bottom;
+            }
+            catch
+            {
+                return IsMouseOver;
+            }
         }
 
         private bool ShouldExpandForCursor()
@@ -1168,6 +1402,7 @@ namespace CodexQuotaWidget
             _disposed = true;
             _transitionVersion++;
             _clockTimer.Stop();
+            _hoverTimer.Stop();
             BeginAnimation(WidthProperty, null);
             BeginAnimation(HeightProperty, null);
             Loaded -= WindowLoaded;
