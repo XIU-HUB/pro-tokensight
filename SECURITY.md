@@ -6,7 +6,7 @@
 
 ## 私密报告漏洞
 
-请不要在公开 Issue、Discussion 或 Pull Request 中披露尚未修复的漏洞。优先通过仓库的 [GitHub Private Vulnerability Reporting](https://github.com/XIU-HUB/pro-tokensight-v1.0/security/advisories/new) 提交安全报告。
+请不要在公开 Issue、Discussion 或 Pull Request 中披露尚未修复的漏洞。优先通过仓库的 [GitHub Private Vulnerability Reporting](https://github.com/XIU-HUB/pro-tokensight/security/advisories/new) 提交安全报告。
 
 报告中请尽量包括：
 
