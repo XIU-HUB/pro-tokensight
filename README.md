@@ -1,7 +1,7 @@
 # Codex 额度桌面小工具
 
 一个原生 Windows 悬浮小工具，实时显示当前 Codex 额度、剩余百分比、重置倒计时和本地开发环境摘要。当前版本：**v2.0.0**。
-
+有疑问发送至作者邮箱   1677415442@qq.com
 ## 直接使用
 
 双击 [`dist/CodexQuotaWidget.exe`](dist/CodexQuotaWidget.exe) 即可运行。需要先安装 Codex CLI 或 Codex 桌面端，并完成账号登录。
